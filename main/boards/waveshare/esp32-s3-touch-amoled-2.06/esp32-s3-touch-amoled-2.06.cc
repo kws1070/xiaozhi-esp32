@@ -23,6 +23,11 @@
 #include <esp_lvgl_port.h>
 #include <lvgl.h>
 
+#if CLAUDE_BUDDY_FACE
+#include "face_widget.h"
+#include "lvgl_theme.h"
+#endif
+
 #define TAG "WaveshareEsp32s3TouchAMOLED2inch06"
 
 class Pmic : public Axp2101 {
@@ -106,6 +111,13 @@ public:
                         width, height, offset_x, offset_y, mirror_x, mirror_y, swap_xy) {
         // Note: UI customization should be done in SetupUI(), not in constructor
         // to ensure lvgl objects are created before accessing them
+#if CLAUDE_BUDDY_FACE
+        // The face is drawn on black (AMOLED): always use the dark theme.
+        auto dark = LvglThemeManager::GetInstance().GetTheme("dark");
+        if (dark != nullptr) {
+            current_theme_ = dark;
+        }
+#endif
     }
 
     virtual void SetupUI() override {
@@ -116,7 +128,59 @@ public:
         lv_obj_set_style_pad_left(status_bar_, LV_HOR_RES*  0.1, 0);
         lv_obj_set_style_pad_right(status_bar_, LV_HOR_RES*  0.1, 0);
         lv_display_add_event_cb(display_, rounder_event_cb, LV_EVENT_INVALIDATE_AREA, NULL);
+
+#if CLAUDE_BUDDY_FACE
+        lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+        face_ = new FaceWidget(lv_screen_active(), 400, 330);
+        lv_obj_align(face_->obj(), LV_ALIGN_CENTER, 0, -20);
+        // Keep the face behind the status bar and subtitles.
+        lv_obj_move_to_index(face_->obj(), 1);
+        face_->SetActivityProvider([this]() {
+            // Something (e.g. a preview image) may have re-shown the stock emoji.
+            if (emoji_box_ != nullptr && !lv_obj_has_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN)) {
+                lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+            }
+            switch (Application::GetInstance().GetDeviceState()) {
+                case kDeviceStateListening:
+                    return FaceWidget::Activity::kListening;
+                case kDeviceStateSpeaking:
+                case kDeviceStateNotifying:
+                    return FaceWidget::Activity::kSpeaking;
+                case kDeviceStateConnecting:
+                    return FaceWidget::Activity::kConnecting;
+                default:
+                    return FaceWidget::Activity::kIdle;
+            }
+        });
+#endif
     }
+
+#if CLAUDE_BUDDY_FACE
+    virtual bool SetEmotion(const char* emotion) override {
+        DisplayLockGuard lock(this);
+        if (face_ == nullptr) {
+            return false;
+        }
+        face_->SetEmotion(emotion);
+        return true;
+    }
+
+    virtual void SetPowerSaveMode(bool on) override {
+        SpiLcdDisplay::SetPowerSaveMode(on);
+        DisplayLockGuard lock(this);
+        if (face_ != nullptr) {
+            face_->SetPowerSave(on);
+        }
+    }
+
+    virtual void SetTheme(Theme* theme) override {
+        auto dark = LvglThemeManager::GetInstance().GetTheme("dark");
+        SpiLcdDisplay::SetTheme(dark != nullptr ? dark : theme);
+    }
+
+private:
+    FaceWidget* face_ = nullptr;
+#endif
 };
 
 class CustomBacklight : public Backlight {

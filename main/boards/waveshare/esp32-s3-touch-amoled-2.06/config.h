@@ -40,4 +40,7 @@
 
 #define DISPLAY_BACKLIGHT_PIN GPIO_NUM_NC
 #define DISPLAY_BACKLIGHT_OUTPUT_INVERT false
+
+// Claude Buddy: replace the emoji with an animated face (0 = stock UI)
+#define CLAUDE_BUDDY_FACE 1
 #endif // _BOARD_CONFIG_H_
