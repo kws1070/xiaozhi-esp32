@@ -21,7 +21,13 @@
 #include "settings.h"
 
 #include <esp_lvgl_port.h>
+#include <esp_heap_caps.h>
+#include <esp_psram.h>
 #include <lvgl.h>
+#include <src/misc/cache/lv_cache.h>
+
+#include <cstring>
+#include <vector>
 
 #if CLAUDE_BUDDY_FACE
 #include "face_widget.h"
@@ -80,7 +86,9 @@ static const sh8601_lcd_init_cmd_t vendor_specific_init[] = {
 };
 
 // 在waveshare_amoled_2_06类之前添加新的显示类
-class CustomLcdDisplay : public SpiLcdDisplay {
+// Same as SpiLcdDisplay, but the LVGL port rotates the picture in software
+// (this panel driver cannot swap X/Y), so the UI can run in landscape.
+class CustomLcdDisplay : public LcdDisplay {
 public:
     static void rounder_event_cb(lv_event_t* e) {
         lv_area_t* area = (lv_area_t* )lv_event_get_param(e);
@@ -107,12 +115,95 @@ public:
                      bool mirror_x,
                      bool mirror_y,
                      bool swap_xy)
-        : SpiLcdDisplay(io_handle, panel_handle,
-                        width, height, offset_x, offset_y, mirror_x, mirror_y, swap_xy) {
-        // Note: UI customization should be done in SetupUI(), not in constructor
-        // to ensure lvgl objects are created before accessing them
+        : LcdDisplay(io_handle, panel_handle, width, height) {
+        // --- copied from SpiLcdDisplay, with sw_rotate enabled ---
+        std::vector<uint16_t> buffer(width_, 0x0000);
+        for (int y = 0; y < height_; y++) {
+            esp_lcd_panel_draw_bitmap(panel_, 0, y, width_, y + 1, buffer.data());
+        }
+        {
+            esp_err_t err = esp_lcd_panel_disp_on_off(panel_, true);
+            if (err != ESP_OK && err != ESP_ERR_NOT_SUPPORTED) {
+                ESP_ERROR_CHECK(err);
+            }
+        }
+
+        lv_init();
+#if CONFIG_SPIRAM
+        size_t psram_size_mb = esp_psram_get_size() / 1024 / 1024;
+        if (psram_size_mb >= 8) {
+#if CONFIG_LV_USE_BUILTIN_MALLOC
+            // Grow the LVGL heap in PSRAM so the 2MB image cache fits (as SpiLcdDisplay).
+            const size_t extra_total = 2560 * 1024;
+            const size_t chunk_size = LV_MEM_SIZE;
+            size_t added = 0;
+            while (added < extra_total) {
+                size_t this_chunk = extra_total - added;
+                if (this_chunk > chunk_size) {
+                    this_chunk = chunk_size;
+                }
+                void* pool = heap_caps_malloc(this_chunk, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (pool == nullptr || lv_mem_add_pool(pool, this_chunk) == nullptr) {
+                    if (pool != nullptr) {
+                        heap_caps_free(pool);
+                    }
+                    ESP_LOGE(TAG, "Failed to add LVGL PSRAM pool");
+                    break;
+                }
+                added += this_chunk;
+            }
+#endif
+            lv_image_cache_resize(2 * 1024 * 1024, true);
+        } else if (psram_size_mb >= 2) {
+            lv_image_cache_resize(512 * 1024, true);
+        }
+#endif
+        lvgl_port_cfg_t port_cfg = ESP_LVGL_PORT_INIT_CONFIG();
+        port_cfg.task_priority = 1;
+#if CONFIG_SOC_CPU_CORES_NUM > 1
+        port_cfg.task_affinity = 1;
+#endif
+        lvgl_port_init(&port_cfg);
+
+        const lvgl_port_display_cfg_t display_cfg = {
+            .io_handle = panel_io_,
+            .panel_handle = panel_,
+            .control_handle = nullptr,
+            .buffer_size = static_cast<uint32_t>(width_ * 20),
+            .double_buffer = false,
+            .trans_size = 0,
+            .hres = static_cast<uint32_t>(width_),
+            .vres = static_cast<uint32_t>(height_),
+            .monochrome = false,
+            .rotation =
+                {
+                    .swap_xy = swap_xy,
+                    .mirror_x = mirror_x,
+                    .mirror_y = mirror_y,
+                },
+            .color_format = LV_COLOR_FORMAT_RGB565,
+            .flags =
+                {
+                    .buff_dma = 1,
+                    .buff_spiram = 0,
+                    .sw_rotate = 1,
+                    .swap_bytes = 1,
+                    .full_refresh = 0,
+                    .direct_mode = 0,
+                },
+        };
+        display_ = lvgl_port_add_disp(&display_cfg);
+        if (display_ == nullptr) {
+            ESP_LOGE(TAG, "Failed to add display");
+            return;
+        }
+        if (offset_x != 0 || offset_y != 0) {
+            lv_display_set_offset(display_, offset_x, offset_y);
+        }
+
 #if CLAUDE_BUDDY_FACE
-        // The face is drawn on black (AMOLED): always use the dark theme.
+        // Claude colours: flat terracotta background, black text and face.
+        ApplyClaudePalette();
         auto dark = LvglThemeManager::GetInstance().GetTheme("dark");
         if (dark != nullptr) {
             current_theme_ = dark;
@@ -121,8 +212,16 @@ public:
     }
 
     virtual void SetupUI() override {
+#if CLAUDE_BUDDY_ROTATION == 90 || CLAUDE_BUDDY_ROTATION == 270
+        {
+            // Rotate before the UI is built so every layout uses the landscape size.
+            DisplayLockGuard lock(this);
+            lv_display_set_rotation(display_, CLAUDE_BUDDY_ROTATION == 90 ? LV_DISPLAY_ROTATION_90
+                                                                         : LV_DISPLAY_ROTATION_270);
+        }
+#endif
         // Call parent SetupUI() first to create all lvgl objects
-        SpiLcdDisplay::SetupUI();
+        LcdDisplay::SetupUI();
 
         DisplayLockGuard lock(this);
         lv_obj_set_style_pad_left(status_bar_, LV_HOR_RES*  0.1, 0);
@@ -131,8 +230,23 @@ public:
 
 #if CLAUDE_BUDDY_FACE
         lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
-        face_ = new FaceWidget(lv_screen_active(), 400, 330);
-        lv_obj_align(face_->obj(), LV_ALIGN_CENTER, 0, -20);
+#if CLAUDE_BUDDY_HIDE_TEXT
+        // Face only: status bar, icons, subtitles and pop-ups are never drawn.
+        // (Fully transparent objects are skipped by LVGL even when the firmware
+        // un-hides them later, so this holds for every state.)
+        for (lv_obj_t* o : {top_bar_, status_bar_, bottom_bar_, low_battery_popup_}) {
+            if (o != nullptr) {
+                lv_obj_set_style_opa(o, LV_OPA_TRANSP, 0);
+            }
+        }
+        face_ = new FaceWidget(lv_screen_active(), 470, 370);
+        lv_obj_align(face_->obj(), LV_ALIGN_CENTER, 0, 0);
+#else
+        // Landscape: wide face between the status bar and the subtitle bar.
+        face_ = new FaceWidget(lv_screen_active(), 440, 300);
+        lv_obj_align(face_->obj(), LV_ALIGN_CENTER, 0, -6);
+#endif
+        face_->SetPalette(kClaudeOrange, lv_color_black());
         // Keep the face behind the status bar and subtitles.
         lv_obj_move_to_index(face_->obj(), 1);
         face_->SetActivityProvider([this]() {
@@ -166,7 +280,7 @@ public:
     }
 
     virtual void SetPowerSaveMode(bool on) override {
-        SpiLcdDisplay::SetPowerSaveMode(on);
+        LcdDisplay::SetPowerSaveMode(on);
         DisplayLockGuard lock(this);
         if (face_ != nullptr) {
             face_->SetPowerSave(on);
@@ -174,12 +288,58 @@ public:
     }
 
     virtual void SetTheme(Theme* theme) override {
+        // Assets or settings may change the theme colours: put ours back.
+        ApplyClaudePalette();
         auto dark = LvglThemeManager::GetInstance().GetTheme("dark");
-        SpiLcdDisplay::SetTheme(dark != nullptr ? dark : theme);
+        LcdDisplay::SetTheme(dark != nullptr ? dark : theme);
+    }
+
+    // No clock: when idle the firmware shows "HH:MM" as the status text.
+    virtual void SetStatus(const char* status) override {
+        LcdDisplay::SetStatus(IsClockText(status) ? "" : status);
     }
 
 private:
+    static constexpr uint32_t kClaudeOrangeHex = 0xD97757;
+    const lv_color_t kClaudeOrange = lv_color_hex(kClaudeOrangeHex);
     FaceWidget* face_ = nullptr;
+
+    static bool IsClockText(const char* s) {
+        // "H:MM" or "HH:MM"
+        if (s == nullptr) {
+            return false;
+        }
+        size_t n = std::strlen(s);
+        if (n != 4 && n != 5) {
+            return false;
+        }
+        size_t colon = n - 3;
+        for (size_t i = 0; i < n; i++) {
+            char c = s[i];
+            if (i == colon ? c != ':' : (c < '0' || c > '9')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void ApplyClaudePalette() {
+        auto t = LvglThemeManager::GetInstance().GetTheme("dark");
+        if (t == nullptr) {
+            return;
+        }
+        const lv_color_t orange = lv_color_hex(kClaudeOrangeHex);
+        const lv_color_t black = lv_color_black();
+        t->set_background_color(orange);
+        t->set_chat_background_color(orange);
+        t->set_text_color(black);
+        t->set_system_text_color(black);
+        t->set_border_color(black);
+        t->set_assistant_bubble_color(orange);
+        t->set_system_bubble_color(orange);
+        t->set_low_battery_color(lv_color_hex(0x7A1F12));
+        t->set_background_image(nullptr);
+    }
 #endif
 };
 

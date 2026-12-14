@@ -27,6 +27,11 @@ public:
     void SetActivity(Activity activity);
     void SetPowerSave(bool on);
 
+    // Flat two-colour look: every feature drawn in |ink| on a |background|
+    // (lids and cheeks are cut out with the background colour). Without this
+    // call the face uses per-emotion colours on black.
+    void SetPalette(lv_color_t background, lv_color_t ink);
+
     // Optional: polled every frame to learn the device activity.
     void SetActivityProvider(std::function<Activity()> provider) { provider_ = std::move(provider); }
 
@@ -65,6 +70,9 @@ private:
     Activity activity_ = Activity::kIdle;
     std::function<Activity()> provider_;
     bool power_save_ = false;
+    bool mono_ = false;
+    lv_color_t bg_color_ = lv_color_black();
+    lv_color_t ink_color_ = lv_color_white();
 
     // animation state
     uint32_t last_tick_ = 0;

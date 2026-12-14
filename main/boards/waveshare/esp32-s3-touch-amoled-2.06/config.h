@@ -43,4 +43,9 @@
 
 // Claude Buddy: replace the emoji with an animated face (0 = stock UI)
 #define CLAUDE_BUDDY_FACE 1
+// Screen rotation done in software: 0 = portrait (stock),
+// 270 = picture turned 90 deg clockwise (landscape), 90 = counter-clockwise.
+#define CLAUDE_BUDDY_ROTATION 270
+// 1 = show only the face (no status bar, icons, subtitles or pop-ups).
+#define CLAUDE_BUDDY_HIDE_TEXT 1
 #endif // _BOARD_CONFIG_H_

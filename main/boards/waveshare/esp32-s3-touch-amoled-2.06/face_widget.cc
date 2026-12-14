@@ -181,6 +181,15 @@ bool FaceWidget::SetEmotion(const char* name) {
 
 void FaceWidget::SetActivity(Activity activity) { activity_ = activity; }
 
+void FaceWidget::SetPalette(lv_color_t background, lv_color_t ink) {
+    mono_ = true;
+    bg_color_ = background;
+    ink_color_ = ink;
+    if (obj_ != nullptr) {
+        lv_obj_invalidate(obj_);
+    }
+}
+
 void FaceWidget::SetPowerSave(bool on) {
     if (power_save_ == on) {
         return;
@@ -380,7 +389,7 @@ static void StrokeArc(lv_layer_t* layer, int32_t cx, int32_t cy, int32_t radius,
 
 void FaceWidget::DrawEye(lv_layer_t* layer, int32_t cx, int32_t cy, float scale, float lid_top,
                          bool inner_is_right, float wink, lv_color_t color) {
-    const lv_color_t black = lv_color_black();
+    const lv_color_t black = bg_color_;  // lids are cut out with the background colour
     float blink = 1.0f;
     if (blink_t_ >= 0) {
         bool sleepy = idle_ms_ > kSleepyAfterMs;
@@ -407,8 +416,10 @@ void FaceWidget::DrawEye(lv_layer_t* layer, int32_t cx, int32_t cy, float scale,
     float rmax = (eh < ew ? eh : ew) / 2;
     const int32_t radius = static_cast<int32_t>(cur_.radius * scale < rmax ? cur_.radius * scale : rmax);
 
-    // soft glow + eye
-    FillRect(layer, x0 - 7, y0 - 7, x1 + 7, y1 + 7, radius + 7, color, 40);
+    // soft glow (only on the dark, coloured look) + eye
+    if (!mono_) {
+        FillRect(layer, x0 - 7, y0 - 7, x1 + 7, y1 + 7, radius + 7, color, 40);
+    }
     FillRect(layer, x0, y0, x1, y1, radius, color, LV_OPA_COVER);
 
     // upper lid (slanted for angry / sad)
@@ -507,13 +518,15 @@ void FaceWidget::DrawMouth(lv_layer_t* layer, int32_t mx, int32_t my, lv_color_t
 void FaceWidget::Draw(lv_layer_t* layer, const lv_area_t& a) {
     const bool listening = activity_ == Activity::kListening;
     const bool sleepy = idle_ms_ > kSleepyAfterMs;
-    lv_color_t color = lv_color_make(static_cast<uint8_t>(cur_.r), static_cast<uint8_t>(cur_.g),
-                                     static_cast<uint8_t>(cur_.b));
+    lv_color_t color = mono_ ? ink_color_
+                             : lv_color_make(static_cast<uint8_t>(cur_.r),
+                                             static_cast<uint8_t>(cur_.g),
+                                             static_cast<uint8_t>(cur_.b));
 
     float bob = breathe_ * 3.0f;
     int32_t cx = a.x1 + w_ / 2;
     int32_t eye_cy = static_cast<int32_t>(a.y1 + h_ * 0.38f + bob + look_y_);
-    int32_t eye_dx = 78;
+    int32_t eye_dx = static_cast<int32_t>(w_ * 0.195f);  // 78 px on the 400 px face
     int32_t look = static_cast<int32_t>(look_x_);
 
     float lid_l = cur_.lid_top_l, lid_r = cur_.lid_top_r;
@@ -534,8 +547,8 @@ void FaceWidget::Draw(lv_layer_t* layer, const lv_area_t& a) {
             cur_.wink_r, color);
 
     if (cur_.blush > 0.02f) {
-        lv_color_t pink = lv_color_make(255, 80, 140);
-        auto opa = static_cast<lv_opa_t>(Clamp(cur_.blush, 0, 1) * 170);
+        lv_color_t pink = mono_ ? lv_color_make(170, 50, 40) : lv_color_make(255, 80, 140);
+        auto opa = static_cast<lv_opa_t>(Clamp(cur_.blush, 0, 1) * (mono_ ? 120 : 170));
         int32_t by = static_cast<int32_t>(eye_cy + cur_.eye_h * 0.5f + 20);
         for (int side = -1; side <= 1; side += 2) {
             int32_t bx = cx + side * (eye_dx + 14) + look;
@@ -549,7 +562,7 @@ void FaceWidget::Draw(lv_layer_t* layer, const lv_area_t& a) {
         int32_t ty = static_cast<int32_t>(eye_cy + cur_.eye_h * 0.45f + phase * 70);
         auto opa = static_cast<lv_opa_t>((1 - phase) * 255);
         FillRect(layer, tx - 7, ty - 9, tx + 7, ty + 9, LV_RADIUS_CIRCLE,
-                 lv_color_make(120, 190, 255), opa);
+                 mono_ ? ink_color_ : lv_color_make(120, 190, 255), opa);
     }
 
     int32_t mouth_y = static_cast<int32_t>(a.y1 + h_ * 0.82f + bob * 0.6f + look_y_ * 0.3f);
