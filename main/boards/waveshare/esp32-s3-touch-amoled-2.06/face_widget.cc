@@ -27,6 +27,19 @@ FaceWidget::Params Neutral() {
     return p;
 }
 
+// Canonical emotion names, index = FaceWidget emotion index.
+constexpr const char* kEmotionNames[FaceWidget::kEmotionCount] = {
+    "neutral", "happy",       "laughing", "sad",    "crying",  "angry",
+    "surprised", "thinking",  "loving",   "kissy",  "embarrassed", "sleepy",
+    "winking",   "confused",  "cool",     "relaxed", "silly",  "delicious",
+};
+
+struct Alias {
+    const char* from;
+    const char* to;
+};
+constexpr Alias kAliases[] = {{"funny", "laughing"}, {"shocked", "surprised"}, {"confident", "cool"}};
+
 bool Preset(const char* name, FaceWidget::Params& p) {
     p = Neutral();
     if (name == nullptr || strcmp(name, "neutral") == 0) {
@@ -152,7 +165,7 @@ FaceWidget::FaceWidget(lv_obj_t* parent, int32_t w, int32_t h) : w_(w), h_(h) {
     lv_obj_remove_flag(obj_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_event_cb(obj_, DrawEventCb, LV_EVENT_DRAW_MAIN, this);
 
-    Preset("neutral", target_);
+    LoadShape(0, target_);
     cur_ = target_;
     last_tick_ = lv_tick_get();
     timer_ = lv_timer_create(TimerCb, kFramePeriodMs, this);
@@ -168,15 +181,128 @@ FaceWidget::~FaceWidget() {
 }
 
 bool FaceWidget::SetEmotion(const char* name) {
-    bool known = Preset(name, target_);
+    int index = EmotionIndex(name);
+    bool known = index >= 0;
     if (!known) {
-        Preset("neutral", target_);
+        index = 0;
+    }
+    emotion_index_ = index;
+    if (!previewing_) {
+        shown_index_ = index;
+        LoadShape(index, target_);
     }
     // A new expression usually comes with a glance and a blink: feels alive.
-    if (blink_t_ < 0 && (Rand() % 3) == 0) {
+    if (style_.blink && blink_t_ < 0 && (Rand() % 3) == 0) {
         next_blink_ms_ = time_ms_ + 120;
     }
     return known;
+}
+
+const char* FaceWidget::EmotionName(int index) {
+    return (index >= 0 && index < kEmotionCount) ? kEmotionNames[index] : nullptr;
+}
+
+int FaceWidget::EmotionIndex(const char* name) {
+    if (name == nullptr) {
+        return -1;
+    }
+    for (const auto& a : kAliases) {
+        if (strcmp(name, a.from) == 0) {
+            name = a.to;
+            break;
+        }
+    }
+    for (int i = 0; i < kEmotionCount; i++) {
+        if (strcmp(name, kEmotionNames[i]) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+bool FaceWidget::DefaultShape(int index, Params& out) {
+    const char* name = EmotionName(index);
+    if (name == nullptr) {
+        return false;
+    }
+    return Preset(name, out);
+}
+
+bool FaceWidget::LoadShape(int index, Params& out) const {
+    if (index < 0 || index >= kEmotionCount) {
+        return Preset("neutral", out);
+    }
+    if (has_custom_[index]) {
+        out = custom_[index];
+        return true;
+    }
+    return DefaultShape(index, out);
+}
+
+bool FaceWidget::SetShape(int index, const Params& p) {
+    if (index < 0 || index >= kEmotionCount) {
+        return false;
+    }
+    custom_[index] = p;
+    has_custom_[index] = true;
+    if (index == shown_index_) {
+        LoadShape(index, target_);
+    }
+    return true;
+}
+
+bool FaceWidget::ClearShape(int index) {
+    if (index < 0 || index >= kEmotionCount) {
+        return false;
+    }
+    has_custom_[index] = false;
+    if (index == shown_index_) {
+        LoadShape(index, target_);
+    }
+    return true;
+}
+
+bool FaceWidget::HasShape(int index) const {
+    return index >= 0 && index < kEmotionCount && has_custom_[index];
+}
+
+bool FaceWidget::GetShape(int index, Params& out) const {
+    if (index < 0 || index >= kEmotionCount) {
+        return false;
+    }
+    return LoadShape(index, out);
+}
+
+void FaceWidget::Preview(const char* emotion, Activity activity, uint32_t ms) {
+    int index = EmotionIndex(emotion);
+    if (index < 0) {
+        index = 0;
+    }
+    previewing_ = true;
+    shown_index_ = index;
+    preview_activity_ = activity;
+    preview_until_ms_ = time_ms_ + ms;
+    LoadShape(index, target_);
+}
+
+void FaceWidget::SetStyle(const Style& style) {
+    style_ = style;
+    if (!style_.wander) {
+        look_tx_ = 0;
+        look_ty_ = 0;
+    }
+    if (obj_ != nullptr) {
+        lv_obj_invalidate(obj_);
+    }
+}
+
+void FaceWidget::Resize(int32_t w, int32_t h) {
+    w_ = w;
+    h_ = h;
+    if (obj_ != nullptr) {
+        lv_obj_set_size(obj_, w, h);
+        lv_obj_invalidate(obj_);
+    }
 }
 
 void FaceWidget::SetActivity(Activity activity) { activity_ = activity; }
@@ -227,12 +353,24 @@ void FaceWidget::Tick(uint32_t dt) {
     if (provider_) {
         activity_ = provider_();
     }
+    if (previewing_) {
+        if (static_cast<int32_t>(time_ms_ - preview_until_ms_) >= 0) {
+            previewing_ = false;
+            shown_index_ = emotion_index_;
+            LoadShape(shown_index_, target_);
+        } else {
+            activity_ = preview_activity_;
+        }
+    }
     idle_ms_ = (activity_ == Activity::kIdle) ? idle_ms_ + dt : 0;
     const bool engaged = activity_ == Activity::kListening || activity_ == Activity::kSpeaking;
     const bool sleepy = idle_ms_ > kSleepyAfterMs;
 
     // Gaze: wander when idle, mostly look at the user when talking.
-    if (time_ms_ >= next_look_ms_) {
+    if (!style_.wander) {
+        look_tx_ = 0;
+        look_ty_ = 0;
+    } else if (time_ms_ >= next_look_ms_) {
         if (engaged) {
             look_tx_ = RandF(-9, 9);
             look_ty_ = RandF(-5, 5);
@@ -252,7 +390,7 @@ void FaceWidget::Tick(uint32_t dt) {
     look_y_ = Lerp(look_y_, look_ty_ + cur_.look_y, kl);
 
     // Blinking.
-    if (blink_t_ < 0 && time_ms_ >= next_blink_ms_) {
+    if (style_.blink && blink_t_ < 0 && time_ms_ >= next_blink_ms_) {
         blink_t_ = 0;
         double_blink_ = (Rand() % 6) == 0;
         next_blink_ms_ = time_ms_ + static_cast<uint32_t>(sleepy ? RandF(3000, 7000)
@@ -282,7 +420,8 @@ void FaceWidget::Tick(uint32_t dt) {
     }
     talk_ = Lerp(talk_, talk_target_, Clamp(dt / 45.0f, 0, 1));
 
-    breathe_ = sinf(static_cast<float>(time_ms_ % 4000) / 4000.0f * 2 * kPi);
+    breathe_ = style_.breathe ? sinf(static_cast<float>(time_ms_ % 4000) / 4000.0f * 2 * kPi)
+                              : 0.0f;
 
     // Ease the expression towards the target.
     float k = Clamp(dt / 110.0f, 0, 1);
@@ -399,12 +538,14 @@ void FaceWidget::DrawEye(lv_layer_t* layer, int32_t cx, int32_t cy, float scale,
                                       : 1.0f - (blink_t_ - close_ms) / open_ms;
         blink = 1.0f - 0.95f * Clamp(b, 0, 1);
     }
+    scale *= style_.size;
     const float ew = cur_.eye_w * scale;
     const float eh0 = cur_.eye_h * scale;
 
     if (wink > 0.5f) {  // closed happy eye: "^"
         StrokeArc(layer, cx, static_cast<int32_t>(cy + eh0 * 0.2f),
-                  static_cast<int32_t>(ew * 0.42f), 205, 335, 13, color, LV_OPA_COVER);
+                  static_cast<int32_t>(ew * 0.42f), 205, 335,
+                  static_cast<int32_t>(style_.line * 1.3f), color, LV_OPA_COVER);
         return;
     }
 
@@ -455,8 +596,9 @@ void FaceWidget::DrawEye(lv_layer_t* layer, int32_t cx, int32_t cy, float scale,
 void FaceWidget::DrawMouth(lv_layer_t* layer, int32_t mx, int32_t my, lv_color_t color) {
     const bool speaking = activity_ == Activity::kSpeaking;
     float open = Clamp(cur_.mouth_open + (speaking ? talk_ * 0.8f : 0), 0, 1);
-    const float mw = cur_.mouth_w;
-    const float open_px = open * 42;
+    const float mw = cur_.mouth_w * style_.size;
+    const float open_px = open * 42 * style_.size;
+    const int32_t line = static_cast<int32_t>(style_.line < 2 ? 2 : style_.line);
 
     if (open_px > 5) {
         if (cur_.mouth_smile > 0.45f) {
@@ -484,14 +626,15 @@ void FaceWidget::DrawMouth(lv_layer_t* layer, int32_t mx, int32_t my, lv_color_t
                  LV_RADIUS_CIRCLE, color, LV_OPA_COVER);
         return;
     }
-    if (mw < 24) {  // kissy "o"
-        StrokeArc(layer, mx, my, 10, 0, 360, 6, color, LV_OPA_COVER);
+    if (cur_.mouth_w < 24) {  // kissy "o"
+        StrokeArc(layer, mx, my, static_cast<int32_t>(10 * style_.size), 0, 360,
+                  static_cast<int32_t>(line * 0.6f), color, LV_OPA_COVER);
         return;
     }
     const float s = cur_.mouth_smile;
     if (fabsf(s) < 0.08f) {
-        FillRect(layer, static_cast<int32_t>(mx - mw / 2), my - 5,
-                 static_cast<int32_t>(mx + mw / 2), my + 5, 5, color, LV_OPA_COVER);
+        FillRect(layer, static_cast<int32_t>(mx - mw / 2), my - line / 2,
+                 static_cast<int32_t>(mx + mw / 2), my + line / 2, line / 2, color, LV_OPA_COVER);
         return;
     }
     // Curved mouth: an arc whose chord is the mouth width.
@@ -511,7 +654,7 @@ void FaceWidget::DrawMouth(lv_layer_t* layer, int32_t mx, int32_t my, lv_color_t
         start = static_cast<int32_t>(270 - span_deg / 2);
         end = static_cast<int32_t>(270 + span_deg / 2);
     }
-    StrokeArc(layer, cx, cy, static_cast<int32_t>(radius + 5), start, end, 10, color,
+    StrokeArc(layer, cx, cy, static_cast<int32_t>(radius + line / 2), start, end, line, color,
               LV_OPA_COVER);
 }
 
@@ -525,8 +668,8 @@ void FaceWidget::Draw(lv_layer_t* layer, const lv_area_t& a) {
 
     float bob = breathe_ * 3.0f;
     int32_t cx = a.x1 + w_ / 2;
-    int32_t eye_cy = static_cast<int32_t>(a.y1 + h_ * 0.38f + bob + look_y_);
-    int32_t eye_dx = static_cast<int32_t>(w_ * 0.195f);  // 78 px on the 400 px face
+    int32_t eye_cy = static_cast<int32_t>(a.y1 + h_ * style_.eye_y + bob + look_y_);
+    int32_t eye_dx = static_cast<int32_t>(w_ * style_.eye_gap);  // 78 px on a 400 px face
     int32_t look = static_cast<int32_t>(look_x_);
 
     float lid_l = cur_.lid_top_l, lid_r = cur_.lid_top_r;
@@ -549,7 +692,7 @@ void FaceWidget::Draw(lv_layer_t* layer, const lv_area_t& a) {
     if (cur_.blush > 0.02f) {
         lv_color_t pink = mono_ ? lv_color_make(170, 50, 40) : lv_color_make(255, 80, 140);
         auto opa = static_cast<lv_opa_t>(Clamp(cur_.blush, 0, 1) * (mono_ ? 120 : 170));
-        int32_t by = static_cast<int32_t>(eye_cy + cur_.eye_h * 0.5f + 20);
+        int32_t by = static_cast<int32_t>(eye_cy + cur_.eye_h * style_.size * 0.5f + 20);
         for (int side = -1; side <= 1; side += 2) {
             int32_t bx = cx + side * (eye_dx + 14) + look;
             FillRect(layer, bx - 30, by - 12, bx + 30, by + 12, LV_RADIUS_CIRCLE, pink, opa);
@@ -559,12 +702,13 @@ void FaceWidget::Draw(lv_layer_t* layer, const lv_area_t& a) {
     if (cur_.tear > 0.5f) {
         float phase = static_cast<float>(time_ms_ % 1400) / 1400.0f;
         int32_t tx = cx - eye_dx + look - 26;
-        int32_t ty = static_cast<int32_t>(eye_cy + cur_.eye_h * 0.45f + phase * 70);
+        int32_t ty = static_cast<int32_t>(eye_cy + cur_.eye_h * style_.size * 0.45f + phase * 70);
         auto opa = static_cast<lv_opa_t>((1 - phase) * 255);
         FillRect(layer, tx - 7, ty - 9, tx + 7, ty + 9, LV_RADIUS_CIRCLE,
                  mono_ ? ink_color_ : lv_color_make(120, 190, 255), opa);
     }
 
-    int32_t mouth_y = static_cast<int32_t>(a.y1 + h_ * 0.82f + bob * 0.6f + look_y_ * 0.3f);
+    int32_t mouth_y =
+        static_cast<int32_t>(a.y1 + h_ * style_.mouth_y + bob * 0.6f + look_y_ * 0.3f);
     DrawMouth(layer, cx + look / 2, mouth_y, color);
 }

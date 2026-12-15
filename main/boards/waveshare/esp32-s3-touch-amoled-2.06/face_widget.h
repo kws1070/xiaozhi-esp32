@@ -35,6 +35,18 @@ public:
     // Optional: polled every frame to learn the device activity.
     void SetActivityProvider(std::function<Activity()> provider) { provider_ = std::move(provider); }
 
+    // Face layout and motion that can be changed while running (face editor).
+    struct Style {
+        float eye_gap = 0.195f;  // half the distance between the eyes, fraction of face width
+        float eye_y = 0.38f;     // eye centre, fraction of face height
+        float mouth_y = 0.82f;   // mouth centre, fraction of face height
+        float size = 1.0f;       // scales eyes and mouth
+        float line = 10.0f;      // mouth line thickness in px
+        bool blink = true;
+        bool wander = true;      // eyes look around by themselves
+        bool breathe = true;     // gentle up/down movement
+    };
+
     struct Params {
         float eye_w, eye_h, radius;
         float lid_top_l, lid_top_r;  // 0..1 of eye height covered from above
@@ -49,7 +61,28 @@ public:
         float tear;
     };
 
+    // --- face editor support ---
+    void SetStyle(const Style& style);
+    const Style& style() const { return style_; }
+    void Resize(int32_t w, int32_t h);
+
+    // Emotion names known to the face (aliases like "funny" map onto these).
+    static constexpr int kEmotionCount = 18;
+    static const char* EmotionName(int index);  // nullptr when out of range
+    static int EmotionIndex(const char* name);   // -1 when unknown; resolves aliases
+    static bool DefaultShape(int index, Params& out);
+
+    // Replace / restore the shape of one emotion. Returns false for a bad index.
+    bool SetShape(int index, const Params& p);
+    bool ClearShape(int index);
+    bool HasShape(int index) const;
+    bool GetShape(int index, Params& out) const;  // custom shape or default
+
+    // Show |emotion| (and pretend |activity|) for |ms|, then go back.
+    void Preview(const char* emotion, Activity activity, uint32_t ms);
+
 private:
+    bool LoadShape(int index, Params& out) const;
     static void DrawEventCb(lv_event_t* e);
     static void TimerCb(lv_timer_t* t);
 
@@ -70,6 +103,14 @@ private:
     Activity activity_ = Activity::kIdle;
     std::function<Activity()> provider_;
     bool power_save_ = false;
+    Style style_{};
+    Params custom_[kEmotionCount]{};
+    bool has_custom_[kEmotionCount]{};
+    int emotion_index_ = 0;      // what SetEmotion() asked for
+    int shown_index_ = 0;        // what is on screen (differs during a preview)
+    uint32_t preview_until_ms_ = 0;
+    Activity preview_activity_ = Activity::kIdle;
+    bool previewing_ = false;
     bool mono_ = false;
     lv_color_t bg_color_ = lv_color_black();
     lv_color_t ink_color_ = lv_color_white();

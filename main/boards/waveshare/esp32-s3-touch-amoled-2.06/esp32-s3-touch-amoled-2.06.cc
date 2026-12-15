@@ -30,8 +30,13 @@
 #include <vector>
 
 #if CLAUDE_BUDDY_FACE
+#include "buddy_config.h"
 #include "face_widget.h"
 #include "lvgl_theme.h"
+
+#include <cJSON.h>
+#include <esp_system.h>
+#include <esp_timer.h>
 #endif
 
 #define TAG "WaveshareEsp32s3TouchAMOLED2inch06"
@@ -114,8 +119,16 @@ public:
                      int offset_y,
                      bool mirror_x,
                      bool mirror_y,
-                     bool swap_xy)
-        : LcdDisplay(io_handle, panel_handle, width, height) {
+                     bool swap_xy
+#if CLAUDE_BUDDY_FACE
+                     , const BuddyLook& look
+#endif
+                     )
+        : LcdDisplay(io_handle, panel_handle, width, height)
+#if CLAUDE_BUDDY_FACE
+        , look_(look)
+#endif
+    {
         // --- copied from SpiLcdDisplay, with sw_rotate enabled ---
         std::vector<uint16_t> buffer(width_, 0x0000);
         for (int y = 0; y < height_; y++) {
@@ -202,8 +215,8 @@ public:
         }
 
 #if CLAUDE_BUDDY_FACE
-        // Claude colours: flat terracotta background, black text and face.
-        ApplyClaudePalette();
+        // Claude colours by default: flat terracotta background, black face.
+        ApplyPalette();
         auto dark = LvglThemeManager::GetInstance().GetTheme("dark");
         if (dark != nullptr) {
             current_theme_ = dark;
@@ -212,12 +225,13 @@ public:
     }
 
     virtual void SetupUI() override {
-#if CLAUDE_BUDDY_ROTATION == 90 || CLAUDE_BUDDY_ROTATION == 270
-        {
-            // Rotate before the UI is built so every layout uses the landscape size.
+#if CLAUDE_BUDDY_FACE
+        if (look_.rotation != 0) {
+            // Rotate before the UI is built so every layout uses the rotated size.
             DisplayLockGuard lock(this);
-            lv_display_set_rotation(display_, CLAUDE_BUDDY_ROTATION == 90 ? LV_DISPLAY_ROTATION_90
-                                                                         : LV_DISPLAY_ROTATION_270);
+            lv_display_set_rotation(display_, look_.rotation == 90    ? LV_DISPLAY_ROTATION_90
+                                              : look_.rotation == 180 ? LV_DISPLAY_ROTATION_180
+                                                                      : LV_DISPLAY_ROTATION_270);
         }
 #endif
         // Call parent SetupUI() first to create all lvgl objects
@@ -230,25 +244,11 @@ public:
 
 #if CLAUDE_BUDDY_FACE
         lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
-#if CLAUDE_BUDDY_HIDE_TEXT
-        // Face only: status bar, icons, subtitles and pop-ups are never drawn.
-        // (Fully transparent objects are skipped by LVGL even when the firmware
-        // un-hides them later, so this holds for every state.)
-        for (lv_obj_t* o : {top_bar_, status_bar_, bottom_bar_, low_battery_popup_}) {
-            if (o != nullptr) {
-                lv_obj_set_style_opa(o, LV_OPA_TRANSP, 0);
-            }
-        }
-        face_ = new FaceWidget(lv_screen_active(), 470, 370);
-        lv_obj_align(face_->obj(), LV_ALIGN_CENTER, 0, 0);
-#else
-        // Landscape: wide face between the status bar and the subtitle bar.
-        face_ = new FaceWidget(lv_screen_active(), 440, 300);
-        lv_obj_align(face_->obj(), LV_ALIGN_CENTER, 0, -6);
-#endif
-        face_->SetPalette(kClaudeOrange, lv_color_black());
+        face_ = new FaceWidget(lv_screen_active(), look_.face_w, look_.face_h);
         // Keep the face behind the status bar and subtitles.
         lv_obj_move_to_index(face_->obj(), 1);
+        LoadShapes();
+        ApplyLookLocked();
         face_->SetActivityProvider([this]() {
             // Something (e.g. a preview image) may have re-shown the stock emoji.
             if (emoji_box_ != nullptr && !lv_obj_has_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN)) {
@@ -289,7 +289,7 @@ public:
 
     virtual void SetTheme(Theme* theme) override {
         // Assets or settings may change the theme colours: put ours back.
-        ApplyClaudePalette();
+        ApplyPalette();
         auto dark = LvglThemeManager::GetInstance().GetTheme("dark");
         LcdDisplay::SetTheme(dark != nullptr ? dark : theme);
     }
@@ -299,10 +299,109 @@ public:
         LcdDisplay::SetStatus(IsClockText(status) ? "" : status);
     }
 
+    // --- face editor (called from the MCP tools on the main task) ---
+
+    // Colours, text, face size/position and style. Rotation needs a restart.
+    void ApplyLook(const BuddyLook& look) {
+        DisplayLockGuard lock(this);
+        look_ = look;
+        ApplyLookLocked();
+    }
+
+    // Custom shape for one emotion; |json| empty = back to the built-in shape.
+    bool SetShape(int index, const char* json) {
+        DisplayLockGuard lock(this);
+        if (face_ == nullptr || FaceWidget::EmotionName(index) == nullptr) {
+            return false;
+        }
+        Settings settings("buddy", true);
+        std::string key = "s" + std::to_string(index);
+        if (json == nullptr || json[0] == '\0') {
+            face_->ClearShape(index);
+            settings.EraseKey(key);
+            return true;
+        }
+        FaceWidget::Params p{};
+        FaceWidget::DefaultShape(index, p);
+        if (!ShapeFromJson(json, p)) {
+            return false;
+        }
+        face_->SetShape(index, p);
+        std::string stored = ShapeToJson(p);
+        if (settings.GetString(key) != stored) {
+            settings.SetString(key, stored);
+        }
+        return true;
+    }
+
+    void Preview(const char* emotion, FaceWidget::Activity activity, uint32_t ms) {
+        DisplayLockGuard lock(this);
+        if (face_ != nullptr) {
+            face_->Preview(emotion, activity, ms);
+        }
+    }
+
+    // {"happy":{...}, ...} for every emotion that has a custom shape.
+    cJSON* ShapesJson() {
+        DisplayLockGuard lock(this);
+        cJSON* obj = cJSON_CreateObject();
+        if (face_ == nullptr) {
+            return obj;
+        }
+        for (int i = 0; i < FaceWidget::kEmotionCount; i++) {
+            FaceWidget::Params p{};
+            if (face_->HasShape(i) && face_->GetShape(i, p)) {
+                cJSON* shape = cJSON_Parse(ShapeToJson(p).c_str());
+                if (shape != nullptr) {
+                    cJSON_AddItemToObject(obj, FaceWidget::EmotionName(i), shape);
+                }
+            }
+        }
+        return obj;
+    }
+
 private:
-    static constexpr uint32_t kClaudeOrangeHex = 0xD97757;
-    const lv_color_t kClaudeOrange = lv_color_hex(kClaudeOrangeHex);
+    BuddyLook look_;
     FaceWidget* face_ = nullptr;
+
+    void LoadShapes() {
+        Settings settings("buddy", false);
+        for (int i = 0; i < FaceWidget::kEmotionCount; i++) {
+            std::string json = settings.GetString("s" + std::to_string(i));
+            if (json.empty()) {
+                continue;
+            }
+            FaceWidget::Params p{};
+            FaceWidget::DefaultShape(i, p);
+            if (ShapeFromJson(json.c_str(), p)) {
+                face_->SetShape(i, p);
+            }
+        }
+    }
+
+    // Lock must be held.
+    void ApplyLookLocked() {
+        if (face_ == nullptr) {
+            return;
+        }
+        ApplyPalette();
+        auto dark = LvglThemeManager::GetInstance().GetTheme("dark");
+        if (dark != nullptr) {
+            LcdDisplay::SetTheme(dark);
+        }
+        // Text off: fully transparent objects are skipped by LVGL even when the
+        // firmware un-hides them later, so this holds in every state.
+        const lv_opa_t opa = look_.show_text ? LV_OPA_COVER : LV_OPA_TRANSP;
+        for (lv_obj_t* o : {top_bar_, status_bar_, bottom_bar_, low_battery_popup_}) {
+            if (o != nullptr) {
+                lv_obj_set_style_opa(o, opa, 0);
+            }
+        }
+        face_->SetPalette(lv_color_hex(look_.bg), lv_color_hex(look_.ink));
+        face_->Resize(look_.face_w, look_.face_h);
+        lv_obj_align(face_->obj(), LV_ALIGN_CENTER, look_.face_x, look_.face_y);
+        face_->SetStyle(look_.style);
+    }
 
     static bool IsClockText(const char* s) {
         // "H:MM" or "HH:MM"
@@ -323,20 +422,20 @@ private:
         return true;
     }
 
-    void ApplyClaudePalette() {
+    void ApplyPalette() {
         auto t = LvglThemeManager::GetInstance().GetTheme("dark");
         if (t == nullptr) {
             return;
         }
-        const lv_color_t orange = lv_color_hex(kClaudeOrangeHex);
-        const lv_color_t black = lv_color_black();
-        t->set_background_color(orange);
-        t->set_chat_background_color(orange);
-        t->set_text_color(black);
-        t->set_system_text_color(black);
-        t->set_border_color(black);
-        t->set_assistant_bubble_color(orange);
-        t->set_system_bubble_color(orange);
+        const lv_color_t bg = lv_color_hex(look_.bg);
+        const lv_color_t ink = lv_color_hex(look_.ink);
+        t->set_background_color(bg);
+        t->set_chat_background_color(bg);
+        t->set_text_color(ink);
+        t->set_system_text_color(ink);
+        t->set_border_color(ink);
+        t->set_assistant_bubble_color(bg);
+        t->set_system_bubble_color(bg);
         t->set_low_battery_color(lv_color_hex(0x7A1F12));
         t->set_background_image(nullptr);
     }
@@ -366,6 +465,14 @@ class WaveshareEsp32s3TouchAMOLED2inch06 : public WifiBoard {
 private:
     i2c_master_bus_handle_t i2c_bus_;
     Pmic* pmic_ = nullptr;
+#if CLAUDE_BUDDY_FACE
+    // Declared before boot_button_: the button timing comes from these settings.
+    BuddyLook look_;
+    BuddyButtons buttons_;
+    bool hold_talking_ = false;
+    bool screen_off_ = false;
+    esp_timer_handle_t restart_timer_ = nullptr;
+#endif
     Button boot_button_;
     CustomLcdDisplay* display_;
     CustomBacklight* backlight_;
@@ -415,6 +522,152 @@ private:
         ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_CH_AUTO));
     }
 
+#if CLAUDE_BUDDY_FACE
+    // --- settings stored on the watch (namespace "buddy") ---
+    static BuddyLook LoadLook() {
+        BuddyLook look;
+        look.rotation = CLAUDE_BUDDY_ROTATION;
+        look.show_text = !CLAUDE_BUDDY_HIDE_TEXT;
+        Settings settings("buddy", false);
+        std::string json = settings.GetString("look");
+        if (!json.empty()) {
+            LookFromJson(json.c_str(), look);
+        }
+        return look;
+    }
+
+    static BuddyButtons LoadButtons() {
+        BuddyButtons buttons;
+#if !CONFIG_USE_DEVICE_AEC
+        // Without device-side echo cancellation there is nothing to toggle.
+#else
+        buttons.double_click = ButtonAction::kEchoToggle;
+#endif
+        Settings settings("buddy", false);
+        std::string json = settings.GetString("btn");
+        if (!json.empty()) {
+            ButtonsFromJson(json.c_str(), buttons);
+        }
+        return buttons;
+    }
+
+    static void SaveString(const char* key, const std::string& value) {
+        Settings settings("buddy", true);
+        if (settings.GetString(key) != value) {
+            settings.SetString(key, value);
+        }
+    }
+
+    void RestartSoon() {
+        if (restart_timer_ == nullptr) {
+            esp_timer_create_args_t args = {};
+            args.callback = [](void*) { esp_restart(); };
+            args.name = "buddy_restart";
+            if (esp_timer_create(&args, &restart_timer_) != ESP_OK) {
+                return;
+            }
+        }
+        // Give the reply time to reach the PC first.
+        esp_timer_start_once(restart_timer_, 1500 * 1000);
+    }
+
+    void DoButtonAction(ButtonAction action) {
+        auto& app = Application::GetInstance();
+        switch (action) {
+            case ButtonAction::kNone:
+                break;
+            case ButtonAction::kChat:
+            case ButtonAction::kHoldToTalk:
+                app.ToggleChatState();
+                break;
+            case ButtonAction::kStopTalking:
+                if (app.GetDeviceState() == kDeviceStateSpeaking) {
+                    app.AbortSpeaking(kAbortReasonNone);
+                }
+                break;
+            case ButtonAction::kVolumeUp:
+            case ButtonAction::kVolumeDown: {
+                auto codec = GetAudioCodec();
+                int v = codec->output_volume() + (action == ButtonAction::kVolumeUp ? 10 : -10);
+                codec->SetOutputVolume(v < 0 ? 0 : (v > 100 ? 100 : v));
+                break;
+            }
+            case ButtonAction::kBrightness: {
+                static const int kLevels[] = {100, 60, 30};
+                int next = kLevels[0];
+                for (size_t i = 0; i < 3; i++) {
+                    if (look_.brightness >= kLevels[i]) {
+                        next = kLevels[(i + 1) % 3];
+                        break;
+                    }
+                }
+                look_.brightness = next;
+                screen_off_ = false;
+                backlight_->SetBrightness(static_cast<uint8_t>(next), true);
+                SaveString("look", LookToJson(look_));
+                break;
+            }
+            case ButtonAction::kScreenToggle:
+                screen_off_ = !screen_off_;
+                if (screen_off_) {
+                    backlight_->SetBrightness(0);
+                } else {
+                    backlight_->RestoreBrightness();
+                }
+                break;
+            case ButtonAction::kEchoToggle:
+#if CONFIG_USE_DEVICE_AEC
+                if (app.GetDeviceState() == kDeviceStateIdle) {
+                    app.SetAecMode(app.GetAecMode() == kAecOff ? kAecOnDeviceSide : kAecOff);
+                }
+#endif
+                break;
+            case ButtonAction::kWifiSetup:
+                EnterWifiConfigMode();
+                break;
+            case ButtonAction::kRestart:
+                app.Reboot();
+                break;
+            case ButtonAction::kCount:
+                break;
+        }
+    }
+
+    void InitializeButtons() {
+        boot_button_.OnClick([this]() {
+            auto& app = Application::GetInstance();
+            if (app.GetDeviceState() == kDeviceStateStarting) {
+                EnterWifiConfigMode();
+                return;
+            }
+            if (screen_off_ && buttons_.click != ButtonAction::kScreenToggle) {
+                // Any press wakes a screen that was switched off.
+                DoButtonAction(ButtonAction::kScreenToggle);
+            }
+            DoButtonAction(buttons_.click);
+        });
+        boot_button_.OnDoubleClick([this]() { DoButtonAction(buttons_.double_click); });
+        boot_button_.OnMultipleClick([this]() { DoButtonAction(buttons_.triple_click); }, 3);
+        boot_button_.OnLongPress([this]() {
+            if (buttons_.long_press == ButtonAction::kHoldToTalk) {
+                auto& app = Application::GetInstance();
+                if (app.GetDeviceState() == kDeviceStateSpeaking) {
+                    app.AbortSpeaking(kAbortReasonNone);
+                }
+                hold_talking_ = true;
+                app.StartListening();
+                return;
+            }
+            DoButtonAction(buttons_.long_press);
+        });
+        boot_button_.OnPressUp([this]() {
+            if (hold_talking_) {
+                hold_talking_ = false;
+                Application::GetInstance().StopListening();
+            }
+        });
+    }
+#else
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
             auto& app = Application::GetInstance();
@@ -434,6 +687,7 @@ private:
         });
 #endif
     }
+#endif
 
     void InitializeSH8601Display() {
         esp_lcd_panel_io_handle_t panel_io = nullptr;
@@ -474,7 +728,11 @@ private:
         esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
         esp_lcd_panel_disp_on_off(panel, true);
         display_ = new CustomLcdDisplay(panel_io, panel,
-                                        DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+                                        DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY
+#if CLAUDE_BUDDY_FACE
+                                        , look_
+#endif
+                                        );
         backlight_ = new CustomBacklight(panel_io);
         backlight_->RestoreBrightness();
     }
@@ -489,10 +747,127 @@ private:
                 EnterWifiConfigMode();
                 return true;
             });
+#if CLAUDE_BUDDY_FACE
+        InitializeBuddyTools();
+#endif
     }
 
+#if CLAUDE_BUDDY_FACE
+    // Tools for the Claude Buddy face editor on the PC. "User only": they are
+    // not offered to the language model.
+    void InitializeBuddyTools() {
+        auto& mcp = McpServer::GetInstance();
+
+        mcp.AddUserOnlyTool("self.buddy.get_config", "Claude Buddy: read face/button settings.",
+            PropertyList(), [this](const PropertyList&) -> ToolResult {
+                cJSON* root = cJSON_CreateObject();
+                cJSON_AddNumberToObject(root, "version", 1);
+                cJSON_AddItemToObject(root, "look", cJSON_Parse(LookToJson(look_).c_str()));
+                cJSON_AddItemToObject(root, "buttons", cJSON_Parse(ButtonsToJson(buttons_).c_str()));
+                cJSON_AddItemToObject(root, "shapes", display_->ShapesJson());
+#if CONFIG_USE_DEVICE_AEC
+                cJSON_AddBoolToObject(root, "echo_toggle", true);
+#else
+                cJSON_AddBoolToObject(root, "echo_toggle", false);
+#endif
+                char* text = cJSON_PrintUnformatted(root);
+                std::string out = text != nullptr ? text : "{}";
+                if (text != nullptr) {
+                    cJSON_free(text);
+                }
+                cJSON_Delete(root);
+                return out;
+            });
+
+        mcp.AddUserOnlyTool("self.buddy.set_look",
+            "Claude Buddy: change screen look (JSON). Returns \"ok\" or \"restart\".",
+            PropertyList({Property("config", kPropertyTypeString)}),
+            [this](const PropertyList& props) -> ToolResult {
+                BuddyLook look = look_;
+                if (!LookFromJson(props["config"].value<std::string>().c_str(), look)) {
+                    return std::unexpected<std::string>("config is not a JSON object");
+                }
+                bool restart = look.rotation != look_.rotation;
+                bool bright_changed = look.brightness != look_.brightness;
+                look_ = look;
+                SaveString("look", LookToJson(look_));
+                display_->ApplyLook(look_);
+                if (bright_changed && !screen_off_) {
+                    backlight_->SetBrightness(static_cast<uint8_t>(look_.brightness), true);
+                }
+                if (restart) {
+                    RestartSoon();
+                    return std::string("restart");
+                }
+                return std::string("ok");
+            });
+
+        mcp.AddUserOnlyTool("self.buddy.set_buttons",
+            "Claude Buddy: change BOOT button actions (JSON). Returns \"ok\" or \"restart\".",
+            PropertyList({Property("config", kPropertyTypeString)}),
+            [this](const PropertyList& props) -> ToolResult {
+                BuddyButtons buttons = buttons_;
+                if (!ButtonsFromJson(props["config"].value<std::string>().c_str(), buttons)) {
+                    return std::unexpected<std::string>("config is not a JSON object");
+                }
+                // Press timing is fixed when the button driver starts.
+                bool restart = buttons.long_press_ms != buttons_.long_press_ms ||
+                               buttons.gap_ms != buttons_.gap_ms;
+                buttons_ = buttons;
+                SaveString("btn", ButtonsToJson(buttons_));
+                if (restart) {
+                    RestartSoon();
+                    return std::string("restart");
+                }
+                return std::string("ok");
+            });
+
+        mcp.AddUserOnlyTool("self.buddy.set_shape",
+            "Claude Buddy: custom shape of one emotion (JSON, empty = default).",
+            PropertyList({Property("emotion", kPropertyTypeString),
+                          Property("shape", kPropertyTypeString)}),
+            [this](const PropertyList& props) -> ToolResult {
+                std::string emotion = props["emotion"].value<std::string>();
+                int index = FaceWidget::EmotionIndex(emotion.c_str());
+                if (index < 0) {
+                    return std::unexpected<std::string>("unknown emotion: " + emotion);
+                }
+                if (!display_->SetShape(index, props["shape"].value<std::string>().c_str())) {
+                    return std::unexpected<std::string>("shape is not a JSON object");
+                }
+                return std::string("ok");
+            });
+
+        mcp.AddUserOnlyTool("self.buddy.preview",
+            "Claude Buddy: show an emotion for a few seconds.",
+            PropertyList({Property("emotion", kPropertyTypeString),
+                          Property("activity", kPropertyTypeString, std::string("idle")),
+                          Property("seconds", kPropertyTypeInteger, 4, 1, 30)}),
+            [this](const PropertyList& props) -> ToolResult {
+                std::string activity = props["activity"].value<std::string>();
+                FaceWidget::Activity a = FaceWidget::Activity::kIdle;
+                if (activity == "speaking") {
+                    a = FaceWidget::Activity::kSpeaking;
+                } else if (activity == "listening") {
+                    a = FaceWidget::Activity::kListening;
+                }
+                display_->Preview(props["emotion"].value<std::string>().c_str(), a,
+                                  static_cast<uint32_t>(props["seconds"].value<int>()) * 1000);
+                return std::string("ok");
+            });
+    }
+#endif
+
 public:
-    WaveshareEsp32s3TouchAMOLED2inch06() : boot_button_(BOOT_BUTTON_GPIO) {
+    WaveshareEsp32s3TouchAMOLED2inch06()
+#if CLAUDE_BUDDY_FACE
+        : look_(LoadLook()),
+          buttons_(LoadButtons()),
+          boot_button_(BOOT_BUTTON_GPIO, false, static_cast<uint16_t>(buttons_.long_press_ms),
+                       static_cast<uint16_t>(buttons_.gap_ms)) {
+#else
+        : boot_button_(BOOT_BUTTON_GPIO) {
+#endif
         InitializePowerSaveTimer();
         InitializeCodecI2c();
         InitializeAxp2101();
@@ -501,6 +876,14 @@ public:
         ESP_ERROR_CHECK_WITHOUT_ABORT(AddAmoled206Touch(i2c_bus_, GPIO_NUM_9, GPIO_NUM_38));
         InitializeButtons();
         InitializeTools();
+#if CLAUDE_BUDDY_FACE
+        {
+            // Same value the backlight restored at boot.
+            Settings display_settings("display", false);
+            int b = display_settings.GetInt("brightness", 75);
+            look_.brightness = b < 5 ? 5 : (b > 100 ? 100 : b);
+        }
+#endif
     }
 
     virtual AudioCodec* GetAudioCodec() override {
